@@ -6,7 +6,8 @@ const [root, password] = process.argv.slice(2);
 
 const srv = http.createServer((req, res) => {
   const auth = Buffer.from((req.headers.authorization || '').replace(/^Basic /, ''), 'base64').toString();
-  if (auth.slice(auth.indexOf(':') + 1) !== password) {
+  // the password, or (as GitHub does) the token as user name with x-oauth-basic
+  if (auth.slice(auth.indexOf(':') + 1) !== password && auth !== `${password}:x-oauth-basic`) {
     res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="git"' });
     return res.end();
   }

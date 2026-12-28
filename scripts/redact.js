@@ -50,12 +50,15 @@ const MIN_SECRET_LENGTH = 8;
 const MIN_WORD_LENGTH = 4;
 
 // The shapes below are the ones the platform masks when a run log is read.
+// Two differences from those: a token is also found right after an escape
+// ("\n", "\t") or a colour code, and "[Bearer x]" masks x.
 const CREDENTIAL_HEADER =
-  /((?<![A-Za-z0-9_])(?:authorization|x-pat-jwt|x-jwt)(?:\\*["'])?[ \t]*:[ \t]*(?:\\*["'`])?(?:(?:bearer|basic|token)[ \t]+)?)(?!(?:bearer|basic|token)(?![^\s"'`\\,;]))(?!\$|\{\{|\[REDACTED\])[^\s"'`\\,;]+/gi;
+  /((?<![A-Za-z0-9_](?<!\\[nrt])(?<!\[[0-9;]{0,16}m))(?:authorization|x-pat-jwt|x-jwt)(?:\\*["'])?[ \t]*:[ \t]*(?:\\*["'`\[(])*(?:(?:bearer|basic|token)[ \t]+)?)(?!(?:bearer|basic|token)(?![^\s"'`\\,;]))(?!\$|\{\{|\[|\()[^\s"'`\\,;\])]+/gi;
 const GITHUB_TOKEN =
-  /(?<![A-Za-z0-9])(?:ghs_[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9_-]+)*|gh[pour]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{22,})/g;
-// Anchored on "://": matching the whole scheme backtracks quadratically.
-const URL_PASSWORD = /(?<=[a-z0-9+.-]:\/\/)[^\s/@:"'`<>?#]*:[^\s/@"'`<>]+@/gi;
+  /(?:ghs_[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9_-]+)*|gh[pour]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{22,})/g;
+// Anchored on "://": matching the whole scheme backtracks quadratically. The
+// password may hold "@" or be empty, and ends where the authority ends.
+const URL_PASSWORD = /(?<=[a-z0-9+.-]:\/\/)[^\s/@:"'`<>?#]*:[^\s/"'`<>?#]*@/gi;
 const HTTP_TOKEN_USERINFO =
   /\b(https?:\/\/)(?!\$|\{\{|\[REDACTED\])[^\s/@:"'`<>?#]+@/gi;
 
@@ -65,7 +68,7 @@ function maskJwts(line) {
     const parts = run.split('.');
     const out = [];
     for (let i = 0; i < parts.length; i++) {
-      const match = /\beyJ/.exec(parts[i]);
+      const match = /eyJ/.exec(parts[i]);
       if (
         match &&
         parts[i].length - match.index >= 'eyJ'.length + 8 &&
@@ -179,7 +182,7 @@ function createConfigRedactor(redact) {
       return redact(exported[1]) + REDACTED;
     }
     return redact(line).replace(
-      /((?:token|key|secret|password|passwd|credential)[A-Za-z0-9_]*["']?[ \t]*[:=][ \t]*["']?)(?!\[REDACTED\])[^\s"',}]+/gi,
+      /((?:token|key|secret|password|passwd|credential)[A-Za-z0-9_]{0,40}["']?[ \t]*[:=][ \t]*["']?)(?!\[REDACTED\])[^\s"',}]+/gi,
       `$1${REDACTED}`
     );
   };

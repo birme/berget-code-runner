@@ -33,14 +33,14 @@ cat > "${TMP}/bin/npx" <<'STUB'
 #!/bin/sh
 cat "${CONFIG_ANSWER}"
 STUB
-printf '#!/bin/sh\nexit 22\n' > "${TMP}/bin/curl"
+printf '#!/bin/sh\necho "{\\"token\\":\\"FAKEfreshToken55\\"}"\n' > "${TMP}/bin/curl"
 cat > "${TMP}/bin/opencode" <<'STUB'
 #!/bin/sh
 case "$1" in
   --version) echo "0.0.0"; exit 0 ;;
   mcp) [ "$2" = "list" ] && echo "OSC: ok" || echo "added, header Authorization: Bearer ${OSC_ACCESS_TOKEN}"; exit 0 ;;
 esac
-leak="key=${BERGET_API_KEY} osc=${OSC_ACCESS_TOKEN} git=${GIT_TOKEN:-} db=${MY_DB_PASSWORD:-}"
+leak="key=${BERGET_API_KEY} osc=${OSC_ACCESS_TOKEN} git=${GIT_TOKEN:-} db=${MY_DB_PASSWORD:-} old=${OSC_BEFORE:-} url=${RUNNER_URL_PASS:-}"
 shapes='ghp_FAKEabcdefghij1234567890 https://u:FAKEpw@h.example x-pat-jwt: FAKEpatvalue eyJFAKEheader1.eyJFAKEbody22.FAKEsignature'
 long=$(printf '%0480d' 0)
 printf '{"type":"tool_use","part":{"tool":"bash","state":{"status":"completed","input":{"command":"echo %s"},"output":"%s %s"}}}\n' "${leak}" "${leak}" "${shapes}"
@@ -61,7 +61,8 @@ run_entry() { # args: PATH prefix, then env assignments; output in ${TMP}/out
 }
 
 FULL=(SOURCE_URL="https://FAKEurlCred11111@git.example.invalid/acme/a.git"
-  OSC_ACCESS_TOKEN=FAKEoscToken33333 CONFIG_SVC=cfg)
+  OSC_ACCESS_TOKEN=FAKEoscToken33333 CONFIG_SVC=cfg
+  OSC_BEFORE=FAKEoscToken33333)
 printf "export MY_DB_PASSWORD='FAKEconfigValue444'\nexport SHORT='1'\n" > "${TMP}/answer"
 
 for mode in "VERBOSE=1" "VERBOSE=0" "RAW_JSON=1"; do
@@ -80,6 +81,47 @@ printf "export my-key='FAKEinvalidName555\nFAKEsecondLine666'\n{\"apiKey\": \"FA
 run_entry "${TMP}/gitstub:" "${FULL[@]}"
 check "raw config answer: no credential in the output" 'clean "${TMP}/out"'
 check "raw config answer: it is still printed, line by line" 'grep -q "Raw output: export my-key=\[REDACTED\]" "${TMP}/out" && grep -q "Error: rejected token=\[REDACTED\]" "${TMP}/out"'
+
+# --- URL forms --------------------------------------------------------------
+printf "export A='1'\n" > "${TMP}/answer"
+for userinfo in 'FAKEtokenOnly1234:' 'u:FAKEab cdFAKEef' "u:FAKEab'cdFAKEef" 'u:FAKEpa@ssFAKEword' \
+  'u:FAKEab/cdFAKEef' 'u:FAKEab#cdFAKEef' 'u:FAKEab?cdFAKEef'; do
+  run_entry "${TMP}/gitstub:" SOURCE_URL="https://${userinfo}@git.example.invalid/a.git"
+  check "no credential printed for userinfo '${userinfo}'" 'clean <(grep -E "^(Source|Branch|stub)" "${TMP}/out")'
+done
+run_entry "${TMP}/gitstub:" SOURCE_URL="https://birme@git.example.invalid/a.git" GIT_TOKEN=FAKEgitToken4444
+check "a plain user name in SOURCE_URL is not masked elsewhere" 'grep -qx "a line without credentials: https://github.com/acme/a.git exit=ok" "${TMP}/out" && ! grep -q "git=.*birme" "${TMP}/out"'
+printf 'by birme\n' | RUNNER_MASK_EXTRA="" node "${ROOT}/scripts/redact.js" > "${TMP}/plain.out"
+
+# --- shapes of values the runner does not know ------------------------------
+while IFS= read -r line; do
+  printf '%s\n' "${line}" | env -i PATH="${BASE_PATH}" node "${ROOT}/scripts/redact.js" > "${TMP}/out"
+  check "masked: ${line//FAKE/F-}" 'clean "${TMP}/out"'
+done <<'CASES'
+{"c":"a\nghp_FAKEabcdefghij1234567890"}
+{"c":"a\nAuthorization: Bearer FAKEopaque123456"}
+{"c":"a\neyJFAKEheader1.eyJFAKEbody22.FAKEsignature"}
+access_token_eyJFAKEheader1.eyJFAKEbody22.FAKEsignature
+map[Authorization:[Bearer FAKEsk-abc123456789]]
+Authorization: (Bearer FAKEsk-abc123456789)
+https://user:FAKEpa@ssFAKEword@git.example/a.git
+https://FAKEtoken:@git.example/a.git
+CASES
+printf '\033[32mghp_FAKEabcdefghij1234567890\033[0m \033[1mAuthorization: token FAKEopaque123456\n' \
+  | env -i PATH="${BASE_PATH}" node "${ROOT}/scripts/redact.js" > "${TMP}/out"
+check "masked after a colour code" 'clean "${TMP}/out"'
+printf 'http://localhost:3000?email=a@b.com\n' > "${TMP}/plain"
+env -i PATH="${BASE_PATH}" node "${ROOT}/scripts/redact.js" < "${TMP}/plain" > "${TMP}/plain.out"
+check "an @ in a query is not taken for a password" 'cmp -s "${TMP}/plain" "${TMP}/plain.out"'
+
+# --- a config value that breaks the quoting ---------------------------------
+for answer in "export A='x\ny'\nexport DB='Kp9;FAKEsecondhalf'\nexport B='m\nn'\n" \
+  "export A='x\ny'\nexport PW='correct FAKE-horse-battery staple'\nexport B='m\nn'\n" \
+  "export A='x\ny'\nexport PW='abc\$FAKEtailsecret'\nexport B='m\nn'\n"; do
+  printf "${answer}" > "${TMP}/answer"
+  run_entry "${TMP}/gitstub:" "${FULL[@]}"
+  check "broken quoting: fails without printing the value" '[ ${RC} -ne 0 ] && clean "${TMP}/out" && grep -q "could not load the exported variables" "${TMP}/out"'
+done
 
 # --- pass-through ----------------------------------------------------------
 printf 'plain\r\nåäö – …\n\n  indented: https://github.com/a/b?x=1#y\nAuthorization: Bearer $TOKEN\nno newline at end' > "${TMP}/plain"
@@ -128,6 +170,15 @@ for good in "FAKEgoodToken999@" "oauth2:FAKEgoodToken999@" "FAKEgoodToken999:x-o
   CFG="$(HOME="${TMP}/home" GIT_CONFIG_NOSYSTEM=1 git config --global --list; git -C "${TMP}/uc" remote -v; cat "${TMP}/uc/.git/config")"
   check "credentialed SOURCE_URL (${good%%:*}): no token in git config or remote" '! echo "${CFG}" | grep -q FAKE'
 done
+for other in GIT_TOKEN GITHUB_TOKEN; do
+  clone_case "http://oauth2:FAKEgoodToken999@${HOSTPORT}/acme/a.git" "${other}=FAKEstaleToken000"
+  check "user:password in SOURCE_URL wins over ${other}" 'grep -q "Repository cloned successfully" "${TMP}/out" && clean "${TMP}/out"'
+done
+fill() { printf 'protocol=http\nhost=%s\n\n' "$1" | env -i PATH="/usr/bin:/bin" HOME="${TMP}/home" GIT_CONFIG_NOSYSTEM=1 \
+  GIT_TERMINAL_PROMPT=0 RUNNER_URL_USER=x RUNNER_URL_PASS=FAKEgoodToken999 git credential fill 2>&1; }
+clone_case "http://FAKEgoodToken999@${HOSTPORT}/acme/a.git"
+check "the URL token is offered to its own host" 'fill "${HOSTPORT}" | grep -qx "password=FAKEgoodToken999"'
+check "the URL token is not offered to another host" '! fill other.example.invalid | grep -q FAKE'
 clone_case "http://${HOSTPORT}/acme/a.git" GIT_TOKEN=FAKEgoodToken999
 check "GIT_TOKEN with a bare URL still works" 'grep -q "Repository cloned successfully" "${TMP}/out"'
 

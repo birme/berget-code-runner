@@ -51,6 +51,45 @@ DISALLOWEDTOOLS="${DISALLOWEDTOOLS:-}"
 SUB_PATH="${SUB_PATH:-}"
 BERGET_BASE_URL="${BERGET_BASE_URL:-https://api.berget.ai/v1}"
 
+# Credentials in an http(s) SOURCE_URL: mask them before anything is printed.
+URL_USERINFO=""
+URL_HAS_PASS=0
+URL_USER=""
+URL_PASS=""
+if [[ "${SOURCE_URL}" =~ ^([Hh][Tt][Tt][Pp][Ss]?)://([^/?#]*)@([^/?#]*) ]]; then
+  URL_SCHEME=$(printf '%s' "${BASH_REMATCH[1]}" | tr 'A-Z' 'a-z')
+  URL_USERINFO="${BASH_REMATCH[2]}"
+  URL_HOST="${BASH_REMATCH[3]}"
+  _user="${URL_USERINFO%%:*}"
+  _pass=""
+  if [[ "${URL_USERINFO}" == *:* ]]; then
+    URL_HAS_PASS=1
+    _pass="${URL_USERINFO#*:}"
+  fi
+  URL_USER=$(urldecode "${_user}")
+  URL_PASS=$(urldecode "${_pass}")
+  if [ -n "${_pass}" ] && [ "${_pass}" != "x-oauth-basic" ]; then
+    add_mask "${_pass}"
+    add_mask "${URL_PASS}"
+  elif [ "${URL_HAS_PASS}" = "1" ] || [ "${#_user}" -ge 16 ] || [[ "${_user}" =~ ^(gh[pousr]_|github_pat_) ]]; then
+    # the user part is the token; a short plain user name is left readable
+    add_mask "${_user}"
+    add_mask "${URL_USER}"
+  fi
+  unset _user _pass
+fi
+# A password with an unencoded / ? or # is not a valid URL, but must not be
+# printed either.
+if [[ "${SOURCE_URL}" =~ ^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]*:[^/?#]*[^0-9/?#][^/?#]*[/?#].*@ ]]; then
+  _secret="${SOURCE_URL#*://}"
+  _secret="${_secret#*:}"
+  _secret="${_secret%@*}"
+  add_mask "${_secret}"
+  add_mask "${_secret%%#*}"
+  add_mask "${_secret##*#}"
+  unset _secret
+fi
+
 {
   echo "Source:      ${SOURCE_URL}"
   echo "Model:       ${MODEL_ID:-<default: google/gemma-4-31B-it>}"
@@ -70,30 +109,6 @@ if [[ "${SOURCE_URL}" == *"#"* ]]; then
 fi
 
 export GIT_TOKEN="${GIT_TOKEN:-${GITHUB_TOKEN:-}}"
-
-# Take credentials out of an http(s) SOURCE_URL before git sees it. The
-# credential helper below supplies them, so they never reach the remote URL.
-URL_USERINFO_RE='^([Hh][Tt][Tt][Pp][Ss]?://)([^/?#]*)@(.*)$'
-if [[ "${SOURCE_URL}" =~ ${URL_USERINFO_RE} ]]; then
-  SOURCE_URL="${BASH_REMATCH[1]}${BASH_REMATCH[3]}"
-  _userinfo="${BASH_REMATCH[2]}"
-  _user="${_userinfo%%:*}"
-  _pass=""
-  if [[ "${_userinfo}" == *:* ]]; then _pass="${_userinfo#*:}"; fi
-  if [ -z "${_pass}" ] || [ "${_pass}" = "x-oauth-basic" ]; then
-    _token=$(urldecode "${_user}")
-    _user="x"
-  else
-    _token=$(urldecode "${_pass}")
-    _user=$(urldecode "${_user}")
-  fi
-  add_mask "${_token}"
-  if [ -z "${GIT_TOKEN}" ]; then
-    export GIT_TOKEN="${_token}"
-    export RUNNER_GIT_USERNAME="${_user}"
-  fi
-  unset _userinfo _user _pass _token
-fi
 add_mask "${GIT_TOKEN}"
 
 # Token file for GitHub-connection refresh (see token-refresh.sh). Lives on tmpfs when
@@ -127,7 +142,7 @@ if [ -n "${GIT_TOKEN_FILE:-}" ] && [ -s "${GIT_TOKEN_FILE}" ]; then
 else
   _token="${GIT_TOKEN:-}"
 fi
-echo "username=${RUNNER_GIT_USERNAME:-x}"
+echo "username=x"
 echo "password=${_token}"
 CRED_EOF
   chmod +x "${GIT_CRED_HELPER}"
@@ -137,10 +152,33 @@ else
   echo "Cloning public repository..."
 fi
 
+# Take the credentials out of SOURCE_URL and hand them to git for that host only.
+# user:password wins over GIT_TOKEN; a bare token or user name yields to it.
+if [ -n "${URL_USERINFO}" ]; then
+  SOURCE_URL="${SOURCE_URL%%://*}://${SOURCE_URL#*://"${URL_USERINFO}"@}"
+  if [ "${URL_HAS_PASS}" = "1" ] || { [ -z "${GIT_TOKEN}" ] && [ "${TOKEN_REFRESH_ENABLED:-0}" != "1" ]; }; then
+    if [ "${URL_HAS_PASS}" = "1" ]; then
+      export RUNNER_URL_USER="${URL_USER}" RUNNER_URL_PASS="${URL_PASS}"
+    else
+      export RUNNER_URL_USER="x" RUNNER_URL_PASS="${URL_USER}"
+    fi
+    URL_CRED_HELPER=$(mktemp)
+    cat > "${URL_CRED_HELPER}" << 'URL_CRED_EOF'
+#!/bin/sh
+echo "username=${RUNNER_URL_USER}"
+echo "password=${RUNNER_URL_PASS}"
+URL_CRED_EOF
+    chmod +x "${URL_CRED_HELPER}"
+    # the empty entry drops the helpers configured above for this host
+    git config --global --add "credential.${URL_SCHEME}://${URL_HOST}.helper" ""
+    git config --global --add "credential.${URL_SCHEME}://${URL_HOST}.helper" "${URL_CRED_HELPER}"
+  fi
+fi
+
 CLONE_ARGS=("--depth" "1")
 if [ -n "${BRANCH}" ]; then
   CLONE_ARGS+=("--branch" "${BRANCH}")
-  echo "Branch: ${BRANCH}"
+  echo "Branch: ${BRANCH}" | mask
 fi
 
 git clone "${CLONE_ARGS[@]}" "${SOURCE_URL}" "${WORK_DIR}" 2>&1 | mask
@@ -193,7 +231,13 @@ if [ -n "${OSC_ACCESS_TOKEN:-}" ] && [ -n "${CONFIG_SVC:-}" ]; then
   if [ ${config_exit} -eq 0 ]; then
     valid_exports=$(echo "${config_env_output}" | grep "^export [A-Za-z_][A-Za-z0-9_]*=" || true)
     if [ -n "${valid_exports}" ]; then
-      eval "${valid_exports}"
+      # A value that breaks the quoting would be printed by the shell: discard
+      # its output and say only that loading failed.
+      exec 3>&1
+      trap 'rc=$?; echo "[CONFIG] ERROR: could not load the exported variables" >&3; exit $((rc ? rc : 1))' EXIT
+      { eval "${valid_exports}"; } >/dev/null 2>&1
+      trap - EXIT
+      exec 3>&-
       # names only: redact.js masks the values of the variables loaded here
       export RUNNER_CONFIG_VARS="$(echo "${valid_exports}" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | tr '\n' ' ')"
       var_count=$(echo "${valid_exports}" | wc -l | tr -d ' ')
