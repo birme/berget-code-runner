@@ -4,45 +4,18 @@
 // are printed unchanged so this stays safe if plain text gets mixed in.
 
 const readline = require('readline');
+const { createRedactor } = require('./redact');
 
 const rl = readline.createInterface({ input: process.stdin });
 
-// Redact secrets before anything is printed: the literal values of the runner's
-// credentials (and the refreshed token file contents), plus common token shapes.
-const SECRET_ENV = [
-  'GIT_TOKEN',
-  'GITHUB_TOKEN',
-  'GH_TOKEN',
-  'BERGET_API_KEY',
-  'OSC_ACCESS_TOKEN',
-  'GIT_TOKEN_REFRESH',
-  'CONFIG_API_KEY',
-];
-const secrets = SECRET_ENV.map((k) => process.env[k]).filter(
-  (v) => v && v.length >= 8
-);
-try {
-  if (process.env.GIT_TOKEN_FILE) {
-    const t = require('fs').readFileSync(process.env.GIT_TOKEN_FILE, 'utf8').trim();
-    if (t.length >= 8) secrets.push(t);
-  }
-} catch {
-  // no token file
-}
-const PATTERNS = [
-  /\b(?:ghp|ghs|gho|ghu|ghr)_[A-Za-z0-9]{20,}/g,
-  /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
-  /(Bearer\s+)[A-Za-z0-9._~+\/=-]{8,}/gi,
-];
+// Redact secrets before anything is printed (see redact.js), and before
+// truncating, so a cut can never leave part of a credential.
+const mask = createRedactor();
 
 function redact(s) {
   if (typeof s !== 'string') return s;
-  let out = s;
-  for (const v of secrets) out = out.split(v).join('[REDACTED]');
-  for (const re of PATTERNS) {
-    out = out.replace(re, (m, p1) => (p1 ? `${p1}[REDACTED]` : '[REDACTED]'));
-  }
-  return out;
+  // OpenCode output also gets a bare "Bearer <token>" masked
+  return mask(s).replace(/(Bearer\s+)[A-Za-z0-9._~+\/=-]{8,}/gi, '$1[REDACTED]');
 }
 
 const log = (line) => console.log(redact(line));

@@ -12,6 +12,16 @@ if [ "$(id -u)" = "0" ]; then
   exec runuser -u node -- "$0" "$@"
 fi
 
+# Never let git prompt: a prompt echoes the remote URL.
+export GIT_TERMINAL_PROMPT=0
+
+# Masks credentials in anything printed (see redact.js). RUNNER_MASK_EXTRA holds
+# values that are no longer in the environment; it is not exported.
+RUNNER_MASK_EXTRA=""
+mask() { RUNNER_MASK_EXTRA="${RUNNER_MASK_EXTRA}" node /runner/redact.js "$@"; }
+add_mask() { RUNNER_MASK_EXTRA="${RUNNER_MASK_EXTRA}${1}"$'\n'; }
+urldecode() { local s="${1//\\/\\\\}"; printf '%b' "${s//%/\\x}"; }
+
 echo "=== berget-code-runner ==="
 echo "Starting at $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
@@ -41,12 +51,14 @@ DISALLOWEDTOOLS="${DISALLOWEDTOOLS:-}"
 SUB_PATH="${SUB_PATH:-}"
 BERGET_BASE_URL="${BERGET_BASE_URL:-https://api.berget.ai/v1}"
 
-echo "Source:      ${SOURCE_URL}"
-echo "Model:       ${MODEL_ID:-<default: google/gemma-4-31B-it>}"
-echo "Max turns:   ${MAX_TURNS:-<unlimited>}"
-echo "Sub path:    ${SUB_PATH:-<root>}"
-echo "Berget URL:  ${BERGET_BASE_URL}"
-echo "===================="
+{
+  echo "Source:      ${SOURCE_URL}"
+  echo "Model:       ${MODEL_ID:-<default: google/gemma-4-31B-it>}"
+  echo "Max turns:   ${MAX_TURNS:-<unlimited>}"
+  echo "Sub path:    ${SUB_PATH:-<root>}"
+  echo "Berget URL:  ${BERGET_BASE_URL}"
+  echo "===================="
+} | mask
 
 # --- 2. Clone the repository ---
 WORK_DIR="/usercontent"
@@ -58,6 +70,31 @@ if [[ "${SOURCE_URL}" == *"#"* ]]; then
 fi
 
 export GIT_TOKEN="${GIT_TOKEN:-${GITHUB_TOKEN:-}}"
+
+# Take credentials out of an http(s) SOURCE_URL before git sees it. The
+# credential helper below supplies them, so they never reach the remote URL.
+URL_USERINFO_RE='^([Hh][Tt][Tt][Pp][Ss]?://)([^/?#]*)@(.*)$'
+if [[ "${SOURCE_URL}" =~ ${URL_USERINFO_RE} ]]; then
+  SOURCE_URL="${BASH_REMATCH[1]}${BASH_REMATCH[3]}"
+  _userinfo="${BASH_REMATCH[2]}"
+  _user="${_userinfo%%:*}"
+  _pass=""
+  if [[ "${_userinfo}" == *:* ]]; then _pass="${_userinfo#*:}"; fi
+  if [ -z "${_pass}" ] || [ "${_pass}" = "x-oauth-basic" ]; then
+    _token=$(urldecode "${_user}")
+    _user="x"
+  else
+    _token=$(urldecode "${_pass}")
+    _user=$(urldecode "${_user}")
+  fi
+  add_mask "${_token}"
+  if [ -z "${GIT_TOKEN}" ]; then
+    export GIT_TOKEN="${_token}"
+    export RUNNER_GIT_USERNAME="${_user}"
+  fi
+  unset _userinfo _user _pass _token
+fi
+add_mask "${GIT_TOKEN}"
 
 # Token file for GitHub-connection refresh (see token-refresh.sh). Lives on tmpfs when
 # available. The credential helper prefers this file over GIT_TOKEN when it exists.
@@ -90,7 +127,7 @@ if [ -n "${GIT_TOKEN_FILE:-}" ] && [ -s "${GIT_TOKEN_FILE}" ]; then
 else
   _token="${GIT_TOKEN:-}"
 fi
-echo "username=x"
+echo "username=${RUNNER_GIT_USERNAME:-x}"
 echo "password=${_token}"
 CRED_EOF
   chmod +x "${GIT_CRED_HELPER}"
@@ -106,7 +143,7 @@ if [ -n "${BRANCH}" ]; then
   echo "Branch: ${BRANCH}"
 fi
 
-git clone "${CLONE_ARGS[@]}" "${SOURCE_URL}" "${WORK_DIR}" 2>&1
+git clone "${CLONE_ARGS[@]}" "${SOURCE_URL}" "${WORK_DIR}" 2>&1 | mask
 echo "Repository cloned successfully."
 
 if [ -n "${SUB_PATH}" ]; then
@@ -136,6 +173,8 @@ if [ -n "${OSC_ACCESS_TOKEN:-}" ] && [ -n "${CONFIG_SVC:-}" ]; then
     if [ -n "${_extracted}" ]; then OSC_ENV="${_extracted}"; else OSC_ENV="prod"; fi
   fi
 
+  add_mask "${OSC_ACCESS_TOKEN}"
+
   REFRESH_RESULT=$(curl -sf -X POST \
     "https://token.svc.${OSC_ENV:-prod}.osaas.io/runner-token/refresh" \
     -H "Content-Type: application/json" \
@@ -155,15 +194,17 @@ if [ -n "${OSC_ACCESS_TOKEN:-}" ] && [ -n "${CONFIG_SVC:-}" ]; then
     valid_exports=$(echo "${config_env_output}" | grep "^export [A-Za-z_][A-Za-z0-9_]*=" || true)
     if [ -n "${valid_exports}" ]; then
       eval "${valid_exports}"
+      # names only: redact.js masks the values of the variables loaded here
+      export RUNNER_CONFIG_VARS="$(echo "${valid_exports}" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | tr '\n' ' ')"
       var_count=$(echo "${valid_exports}" | wc -l | tr -d ' ')
       echo "[CONFIG] Loaded ${var_count} environment variable(s)"
     else
       echo "[CONFIG] WARNING: Config service returned success but no valid export statements."
-      echo "[CONFIG] Raw output: ${config_env_output}"
+      echo "[CONFIG] Raw output: ${config_env_output}" | mask --config
     fi
   else
     echo "[CONFIG] ERROR: Failed to load config from '${CONFIG_SVC}' (exit code ${config_exit})."
-    echo "[CONFIG] Raw output: ${config_env_output}"
+    echo "[CONFIG] Raw output: ${config_env_output}" | mask --config
     if echo "${config_env_output}" | grep -qi "expired\|unauthorized\|401"; then
       echo "[CONFIG] Your OSC_ACCESS_TOKEN may have expired. Refresh it and retry."
     fi
@@ -227,7 +268,7 @@ if [ -n "${OSC_ACCESS_TOKEN:-}" ]; then
     echo "ERROR: OSC MCP server registration did not stick in ${CONFIG_FILE}" >&2
     exit 1
   fi
-  echo "OSC MCP server configured (${MCP_URL})"
+  echo "OSC MCP server configured (${MCP_URL})" | mask
 fi
 
 # --- 7. Build the OpenCode command ---
@@ -260,7 +301,7 @@ fi
 # --- 8. Run the OpenCode session ---
 echo ""
 echo "=== OpenCode (Berget) session starting ==="
-echo "Prompt: ${PROMPT}"
+echo "Prompt: ${PROMPT}" | mask
 echo "==========================================="
 echo ""
 
@@ -269,12 +310,13 @@ export OPENCODE_DISABLE_AUTOUPDATE=1
 
 if [ "${STREAM_JSON_ENABLED}" = "1" ] && [ "${RAW_JSON:-0}" != "1" ] && [ "${RAW_JSON:-0}" != "true" ]; then
   set +e
-  opencode "${OPENCODE_ARGS[@]}" "${PROMPT}" | node /runner/format-stream.js
+  RUNNER_MASK_EXTRA="${RUNNER_MASK_EXTRA}" node /runner/redact.js --run-stderr -- \
+    opencode "${OPENCODE_ARGS[@]}" "${PROMPT}" | RUNNER_MASK_EXTRA="${RUNNER_MASK_EXTRA}" node /runner/format-stream.js
   EXIT_CODE=${PIPESTATUS[0]}
   set -e
 else
   set +e
-  opencode "${OPENCODE_ARGS[@]}" "${PROMPT}"
+  mask --run -- opencode "${OPENCODE_ARGS[@]}" "${PROMPT}"
   EXIT_CODE=$?
   set -e
 fi
