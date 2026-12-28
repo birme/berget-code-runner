@@ -55,7 +55,7 @@ const MIN_WORD_LENGTH = 4;
 const CREDENTIAL_HEADER =
   /((?<![A-Za-z0-9_](?<!\\[nrt])(?<!\[[0-9;]{0,16}m))(?:authorization|x-pat-jwt|x-jwt)(?:\\*["'])?[ \t]*:[ \t]*(?:\\*["'`\[(])*(?:(?:bearer|basic|token)[ \t]+)?)(?!(?:bearer|basic|token)(?![^\s"'`\\,;]))(?!\$|\{\{|\[|\()[^\s"'`\\,;\])]+/gi;
 const GITHUB_TOKEN =
-  /(?:ghs_[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9_-]+)*|gh[pour]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{22,})/g;
+  /(?<![A-Za-z0-9](?<!\\[nrt])(?<!\[[0-9;]{0,16}m))(?:ghs_[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9_-]+)*|gh[pour]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{22,})/g;
 // Anchored on "://": matching the whole scheme backtracks quadratically. The
 // password may hold "@" or be empty, and ends where the authority ends.
 const URL_PASSWORD = /(?<=[a-z0-9+.-]:\/\/)[^\s/@:"'`<>?#]*:[^\s/"'`<>?#]*@/gi;

@@ -45,7 +45,7 @@ shapes='ghp_FAKEabcdefghij1234567890 https://u:FAKEpw@h.example x-pat-jwt: FAKEp
 long=$(printf '%0480d' 0)
 printf '{"type":"tool_use","part":{"tool":"bash","state":{"status":"completed","input":{"command":"echo %s"},"output":"%s %s"}}}\n' "${leak}" "${leak}" "${shapes}"
 printf '{"type":"tool_use","part":{"tool":"bash","state":{"status":"completed","input":{},"output":"%s %s"}}}\n' "${long}" "${BERGET_API_KEY}"
-echo "stderr ${leak} ${shapes}" >&2
+printf '%s\n' "stderr ${leak} ${shapes}" >&2
 echo "a line without credentials: https://github.com/acme/a.git exit=ok"
 exit "${AGENT_EXIT:-0}"
 STUB
@@ -85,13 +85,14 @@ check "raw config answer: it is still printed, line by line" 'grep -q "Raw outpu
 # --- URL forms --------------------------------------------------------------
 printf "export A='1'\n" > "${TMP}/answer"
 for userinfo in 'FAKEtokenOnly1234:' 'u:FAKEab cdFAKEef' "u:FAKEab'cdFAKEef" 'u:FAKEpa@ssFAKEword' \
-  'u:FAKEab/cdFAKEef' 'u:FAKEab#cdFAKEef' 'u:FAKEab?cdFAKEef'; do
+  'u:FAKEab/cdFAKEef' 'u:FAKEab#cdFAKEef' 'u:FAKEab?cdFAKEef' 'u:/FAKEabcdef' 'u:123/FAKEabcdef' 'u:12#FAKEabcdef'; do
   run_entry "${TMP}/gitstub:" SOURCE_URL="https://${userinfo}@git.example.invalid/a.git"
   check "no credential printed for userinfo '${userinfo}'" 'clean <(grep -E "^(Source|Branch|stub)" "${TMP}/out")'
 done
 run_entry "${TMP}/gitstub:" SOURCE_URL="https://birme@git.example.invalid/a.git" GIT_TOKEN=FAKEgitToken4444
 check "a plain user name in SOURCE_URL is not masked elsewhere" 'grep -qx "a line without credentials: https://github.com/acme/a.git exit=ok" "${TMP}/out" && ! grep -q "git=.*birme" "${TMP}/out"'
-printf 'by birme\n' | RUNNER_MASK_EXTRA="" node "${ROOT}/scripts/redact.js" > "${TMP}/plain.out"
+run_entry "${TMP}/gitstub:" SOURCE_URL="https://u:FAKEpassword@git.example.invalid/a.git#feature@v2"
+check "a branch with @ stays readable" 'grep -qx "Source:      https://\[REDACTED\]@git.example.invalid/a.git#feature@v2" "${TMP}/out" && grep -qx "Branch: feature@v2" "${TMP}/out"'
 
 # --- shapes of values the runner does not know ------------------------------
 while IFS= read -r line; do
@@ -110,9 +111,9 @@ CASES
 printf '\033[32mghp_FAKEabcdefghij1234567890\033[0m \033[1mAuthorization: token FAKEopaque123456\n' \
   | env -i PATH="${BASE_PATH}" node "${ROOT}/scripts/redact.js" > "${TMP}/out"
 check "masked after a colour code" 'clean "${TMP}/out"'
-printf 'http://localhost:3000?email=a@b.com\n' > "${TMP}/plain"
+printf 'http://localhost:3000?email=a@b.com walkthroughs_for_new_users_2026.md src/highs_and_lows_per_day.ts\n' > "${TMP}/plain"
 env -i PATH="${BASE_PATH}" node "${ROOT}/scripts/redact.js" < "${TMP}/plain" > "${TMP}/plain.out"
-check "an @ in a query is not taken for a password" 'cmp -s "${TMP}/plain" "${TMP}/plain.out"'
+check "ordinary text that resembles a credential is unchanged" 'cmp -s "${TMP}/plain" "${TMP}/plain.out"'
 
 # --- a config value that breaks the quoting ---------------------------------
 for answer in "export A='x\ny'\nexport DB='Kp9;FAKEsecondhalf'\nexport B='m\nn'\n" \
@@ -174,13 +175,49 @@ for other in GIT_TOKEN GITHUB_TOKEN; do
   clone_case "http://oauth2:FAKEgoodToken999@${HOSTPORT}/acme/a.git" "${other}=FAKEstaleToken000"
   check "user:password in SOURCE_URL wins over ${other}" 'grep -q "Repository cloned successfully" "${TMP}/out" && clean "${TMP}/out"'
 done
-fill() { printf 'protocol=http\nhost=%s\n\n' "$1" | env -i PATH="/usr/bin:/bin" HOME="${TMP}/home" GIT_CONFIG_NOSYSTEM=1 \
-  GIT_TERMINAL_PROMPT=0 RUNNER_URL_USER=x RUNNER_URL_PASS=FAKEgoodToken999 git credential fill 2>&1; }
+# asks git for credentials for a host, with the URL ones bound to another or same
+fill() { # host asked, host of SOURCE_URL
+  printf 'protocol=http\nhost=%s\n\n' "$1" | env -i PATH="/usr/bin:/bin" HOME="${TMP}/home" GIT_CONFIG_NOSYSTEM=1 \
+    GIT_TERMINAL_PROMPT=0 RUNNER_URL_SCHEME=http RUNNER_URL_HOST="$2" RUNNER_URL_USER=x RUNNER_URL_PASS=FAKEgoodToken999 \
+    git credential fill 2>&1
+}
 clone_case "http://FAKEgoodToken999@${HOSTPORT}/acme/a.git"
-check "the URL token is offered to its own host" 'fill "${HOSTPORT}" | grep -qx "password=FAKEgoodToken999"'
-check "the URL token is not offered to another host" '! fill other.example.invalid | grep -q FAKE'
+check "the URL token is offered to its own host" 'fill "${HOSTPORT}" "${HOSTPORT}" | grep -qx "password=FAKEgoodToken999"'
+check "the URL token is not offered to another host" '! fill other.example.invalid "${HOSTPORT}" | grep -q FAKE'
+clone_case "http://FAKEgoodToken999@${HOSTPORT}/acme/a.git"
+check "a push after the clone still authenticates" 'env -i PATH="/usr/bin:/bin" HOME="${TMP}/home" GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+  RUNNER_URL_SCHEME=http RUNNER_URL_HOST="${HOSTPORT}" RUNNER_URL_USER=x RUNNER_URL_PASS=FAKEgoodToken999 \
+  git -C "${TMP}/uc" ls-remote origin >/dev/null 2>&1'
 clone_case "http://${HOSTPORT}/acme/a.git" GIT_TOKEN=FAKEgoodToken999
 check "GIT_TOKEN with a bare URL still works" 'grep -q "Repository cloned successfully" "${TMP}/out"'
+
+# characters that need care on the way to git
+kill "${SRV_PID}" 2>/dev/null
+: > "${TMP}/port"
+node "${ROOT}/tests/git-server.js" "${TMP}/srv" 'FAKE%ss\nab\cd100%' > "${TMP}/port" &
+SRV_PID=$!
+disown
+for _ in $(seq 1 50); do [ -s "${TMP}/port" ] && break; sleep 0.1; done
+HOSTPORT="127.0.0.1:$(cat "${TMP}/port")"
+for userinfo in 'u:FAKE%ss\nab\cd100%' 'u:FAKE%25ss%5Cnab%5Ccd100%25' 'FAKE%ss%5Cnab%5Ccd100%'; do
+  clone_case "http://${userinfo}@${HOSTPORT}/acme/a.git"
+  check "backslash and percent in the credential (${userinfo//FAKE/F-}): clone works" 'grep -q "Repository cloned successfully" "${TMP}/out" && clean "${TMP}/out"'
+done
+for host in "%31${HOSTPORT#1}" ; do
+  clone_case "http://u:FAKE%25ss%5Cnab%5Ccd100%25@${host}/acme/a.git"
+  check "percent-encoded host: clone works" 'grep -q "Repository cloned successfully" "${TMP}/out"'
+done
+clone_case "http://u:FAKEpassword@my_git.invalid:1/acme/a.git"
+check "a host name with _ gets its credentials" 'fill my_git.invalid:1 my_git.invalid:1 | grep -qx "password=FAKEgoodToken999"'
+kill "${SRV_PID}" 2>/dev/null
+: > "${TMP}/port"
+node "${ROOT}/tests/git-server.js" "${TMP}/srv" FAKEgoodToken999 > "${TMP}/port" &
+SRV_PID=$!
+disown
+for _ in $(seq 1 50); do [ -s "${TMP}/port" ] && break; sleep 0.1; done
+HOSTPORT="127.0.0.1:$(cat "${TMP}/port")"
+clone_case "http://FAKEgoodToken999@${HOSTPORT}/acme/a.git" GIT_TOKEN_REFRESH=FAKEnonce12345 DEPLOY_MANAGER_URL=http://127.0.0.1:1
+check "URL token with token refresh enabled: clone works" 'grep -q "Repository cloned successfully" "${TMP}/out" && clean "${TMP}/out"'
 
 echo ""
 echo "${PASSES} passed, ${FAILS} failed"

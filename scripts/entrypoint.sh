@@ -20,7 +20,8 @@ export GIT_TERMINAL_PROMPT=0
 RUNNER_MASK_EXTRA=""
 mask() { RUNNER_MASK_EXTRA="${RUNNER_MASK_EXTRA}" node /runner/redact.js "$@"; }
 add_mask() { RUNNER_MASK_EXTRA="${RUNNER_MASK_EXTRA}${1}"$'\n'; }
-urldecode() { local s="${1//\\/\\\\}"; printf '%b' "${s//%/\\x}"; }
+# decodes valid %XX only; a lone % or a backslash stays as it is
+urldecode() { printf '%b' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')"; }
 
 echo "=== berget-code-runner ==="
 echo "Starting at $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -79,8 +80,10 @@ if [[ "${SOURCE_URL}" =~ ^([Hh][Tt][Tt][Pp][Ss]?)://([^/?#]*)@([^/?#]*) ]]; then
   unset _user _pass
 fi
 # A password with an unencoded / ? or # is not a valid URL, but must not be
-# printed either.
-if [[ "${SOURCE_URL}" =~ ^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]*:[^/?#]*[^0-9/?#][^/?#]*[/?#].*@ ]]; then
+# printed either. Digits after the colon read as a port, unless the name before
+# it has no dot.
+if [ -z "${URL_USERINFO}" ] && { [[ "${SOURCE_URL}" =~ ^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]*:[^/?#]*[^0-9/?#][^/?#]*[/?#].*@ ]] \
+  || [[ "${SOURCE_URL}" =~ ^[Hh][Tt][Tt][Pp][Ss]?://[^/?#.:]*:[0-9]*[/?#].*@ ]]; }; then
   _secret="${SOURCE_URL#*://}"
   _secret="${_secret#*:}"
   _secret="${_secret%@*}"
@@ -162,16 +165,38 @@ if [ -n "${URL_USERINFO}" ]; then
     else
       export RUNNER_URL_USER="x" RUNNER_URL_PASS="${URL_USER}"
     fi
+    export RUNNER_URL_SCHEME="${URL_SCHEME}"
+    # as git names it to the helper: decoded, and without an empty port
+    _host=$(urldecode "${URL_HOST%:}")
+    export RUNNER_URL_HOST="$(printf '%s' "${_host}" | tr 'A-Z' 'a-z')"
     URL_CRED_HELPER=$(mktemp)
+    # the helper checks the host itself: git's per-URL config does not match
+    # every host name (one with "_" and a port, for instance)
     cat > "${URL_CRED_HELPER}" << 'URL_CRED_EOF'
 #!/bin/sh
-echo "username=${RUNNER_URL_USER}"
-echo "password=${RUNNER_URL_PASS}"
+[ "$1" = "get" ] || exit 0
+protocol=""
+host=""
+while IFS= read -r line && [ -n "${line}" ]; do
+  case "${line}" in
+    protocol=*) protocol=$(printf '%s' "${line#protocol=}" | tr 'A-Z' 'a-z') ;;
+    host=*) host=$(printf '%s' "${line#host=}" | tr 'A-Z' 'a-z') ;;
+  esac
+done
+[ "${protocol}" = "${RUNNER_URL_SCHEME}" ] && [ "${host}" = "${RUNNER_URL_HOST}" ] || exit 0
+printf 'username=%s\n' "${RUNNER_URL_USER}"
+printf 'password=%s\n' "${RUNNER_URL_PASS}"
 URL_CRED_EOF
     chmod +x "${URL_CRED_HELPER}"
-    # the empty entry drops the helpers configured above for this host
-    git config --global --add "credential.${URL_SCHEME}://${URL_HOST}.helper" ""
-    git config --global --add "credential.${URL_SCHEME}://${URL_HOST}.helper" "${URL_CRED_HELPER}"
+    # asked before the helper above, and silent for every other host
+    git config --global --replace-all credential.helper "${URL_CRED_HELPER}"
+    if [ -n "${GIT_CRED_HELPER:-}" ]; then
+      git config --global --add credential.helper "${GIT_CRED_HELPER}"
+    fi
+  elif [ -z "${GIT_TOKEN}" ]; then
+    # token refresh: start from the URL token, the refresher replaces it
+    export GIT_TOKEN="${URL_USER}"
+    (umask 077; printf '%s' "${GIT_TOKEN}" > "${GIT_TOKEN_FILE}")
   fi
 fi
 
