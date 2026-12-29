@@ -119,6 +119,9 @@ check "MODEL with a slash is not mistaken for provider/model" '[ "$(norm moonsho
 check "an existing berget/ prefix is stripped, not doubled" '[ "$(norm berget/google/gemma-4-31B-it)" = "google/gemma-4-31B-it" ]'
 check "entrypoint always passes --model as berget/<id>" 'grep -q "OPENCODE_ARGS+=(\"--model\" \"berget/\${MODEL_ID}\")" "${ROOT}/scripts/entrypoint.sh"'
 
+# --- no credential in the runner's output ---------------------------------
+check "mask tests pass" 'bash "${ROOT}/tests/mask.sh"'
+
 echo ""
 echo "${PASSES} passed, ${FAILS} failed"
 [ ${FAILS} -eq 0 ]

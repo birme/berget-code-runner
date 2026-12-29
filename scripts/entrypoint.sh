@@ -12,6 +12,17 @@ if [ "$(id -u)" = "0" ]; then
   exec runuser -u node -- "$0" "$@"
 fi
 
+# Never let git prompt: a prompt echoes the remote URL.
+export GIT_TERMINAL_PROMPT=0
+
+# Masks credentials in anything printed (see redact.js). RUNNER_MASK_EXTRA holds
+# values that are no longer in the environment; it is not exported.
+RUNNER_MASK_EXTRA=""
+mask() { RUNNER_MASK_EXTRA="${RUNNER_MASK_EXTRA}" node /runner/redact.js "$@"; }
+add_mask() { RUNNER_MASK_EXTRA="${RUNNER_MASK_EXTRA}${1}"$'\n'; }
+# decodes valid %XX only; a lone % or a backslash stays as it is
+urldecode() { printf '%b' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')"; }
+
 echo "=== berget-code-runner ==="
 echo "Starting at $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
@@ -41,12 +52,55 @@ DISALLOWEDTOOLS="${DISALLOWEDTOOLS:-}"
 SUB_PATH="${SUB_PATH:-}"
 BERGET_BASE_URL="${BERGET_BASE_URL:-https://api.berget.ai/v1}"
 
-echo "Source:      ${SOURCE_URL}"
-echo "Model:       ${MODEL_ID:-<default: google/gemma-4-31B-it>}"
-echo "Max turns:   ${MAX_TURNS:-<unlimited>}"
-echo "Sub path:    ${SUB_PATH:-<root>}"
-echo "Berget URL:  ${BERGET_BASE_URL}"
-echo "===================="
+# Credentials in an http(s) SOURCE_URL: mask them before anything is printed.
+URL_USERINFO=""
+URL_HAS_PASS=0
+URL_USER=""
+URL_PASS=""
+if [[ "${SOURCE_URL}" =~ ^([Hh][Tt][Tt][Pp][Ss]?)://([^/?#]*)@([^/?#]*) ]]; then
+  URL_SCHEME=$(printf '%s' "${BASH_REMATCH[1]}" | tr 'A-Z' 'a-z')
+  URL_USERINFO="${BASH_REMATCH[2]}"
+  URL_HOST="${BASH_REMATCH[3]}"
+  _user="${URL_USERINFO%%:*}"
+  _pass=""
+  if [[ "${URL_USERINFO}" == *:* ]]; then
+    URL_HAS_PASS=1
+    _pass="${URL_USERINFO#*:}"
+  fi
+  URL_USER=$(urldecode "${_user}")
+  URL_PASS=$(urldecode "${_pass}")
+  if [ -n "${_pass}" ] && [ "${_pass}" != "x-oauth-basic" ]; then
+    add_mask "${_pass}"
+    add_mask "${URL_PASS}"
+  elif [ "${URL_HAS_PASS}" = "1" ] || [ "${#_user}" -ge 16 ] || [[ "${_user}" =~ ^(gh[pousr]_|github_pat_) ]]; then
+    # the user part is the token; a short plain user name is left readable
+    add_mask "${_user}"
+    add_mask "${URL_USER}"
+  fi
+  unset _user _pass
+fi
+# A password with an unencoded / ? or # is not a valid URL, but must not be
+# printed either. Digits after the colon read as a port, unless the name before
+# it has no dot.
+if [ -z "${URL_USERINFO}" ] && { [[ "${SOURCE_URL}" =~ ^[Hh][Tt][Tt][Pp][Ss]?://[^/?#]*:[^/?#]*[^0-9/?#][^/?#]*[/?#].*@ ]] \
+  || [[ "${SOURCE_URL}" =~ ^[Hh][Tt][Tt][Pp][Ss]?://[^/?#.:]*:[0-9]*[/?#].*@ ]]; }; then
+  _secret="${SOURCE_URL#*://}"
+  _secret="${_secret#*:}"
+  _secret="${_secret%@*}"
+  add_mask "${_secret}"
+  add_mask "${_secret%%#*}"
+  add_mask "${_secret##*#}"
+  unset _secret
+fi
+
+{
+  echo "Source:      ${SOURCE_URL}"
+  echo "Model:       ${MODEL_ID:-<default: google/gemma-4-31B-it>}"
+  echo "Max turns:   ${MAX_TURNS:-<unlimited>}"
+  echo "Sub path:    ${SUB_PATH:-<root>}"
+  echo "Berget URL:  ${BERGET_BASE_URL}"
+  echo "===================="
+} | mask
 
 # --- 2. Clone the repository ---
 WORK_DIR="/usercontent"
@@ -58,6 +112,7 @@ if [[ "${SOURCE_URL}" == *"#"* ]]; then
 fi
 
 export GIT_TOKEN="${GIT_TOKEN:-${GITHUB_TOKEN:-}}"
+add_mask "${GIT_TOKEN}"
 
 # Token file for GitHub-connection refresh (see token-refresh.sh). Lives on tmpfs when
 # available. The credential helper prefers this file over GIT_TOKEN when it exists.
@@ -100,13 +155,58 @@ else
   echo "Cloning public repository..."
 fi
 
+# Take the credentials out of SOURCE_URL and hand them to git for that host only.
+# user:password wins over GIT_TOKEN; a bare token or user name yields to it.
+if [ -n "${URL_USERINFO}" ]; then
+  SOURCE_URL="${SOURCE_URL%%://*}://${SOURCE_URL#*://"${URL_USERINFO}"@}"
+  if [ "${URL_HAS_PASS}" = "1" ] || { [ -z "${GIT_TOKEN}" ] && [ "${TOKEN_REFRESH_ENABLED:-0}" != "1" ]; }; then
+    if [ "${URL_HAS_PASS}" = "1" ]; then
+      export RUNNER_URL_USER="${URL_USER}" RUNNER_URL_PASS="${URL_PASS}"
+    else
+      export RUNNER_URL_USER="x" RUNNER_URL_PASS="${URL_USER}"
+    fi
+    export RUNNER_URL_SCHEME="${URL_SCHEME}"
+    # as git names it to the helper: decoded, and without an empty port
+    _host=$(urldecode "${URL_HOST%:}")
+    export RUNNER_URL_HOST="$(printf '%s' "${_host}" | tr 'A-Z' 'a-z')"
+    URL_CRED_HELPER=$(mktemp)
+    # the helper checks the host itself: git's per-URL config does not match
+    # every host name (one with "_" and a port, for instance)
+    cat > "${URL_CRED_HELPER}" << 'URL_CRED_EOF'
+#!/bin/sh
+[ "$1" = "get" ] || exit 0
+protocol=""
+host=""
+while IFS= read -r line && [ -n "${line}" ]; do
+  case "${line}" in
+    protocol=*) protocol=$(printf '%s' "${line#protocol=}" | tr 'A-Z' 'a-z') ;;
+    host=*) host=$(printf '%s' "${line#host=}" | tr 'A-Z' 'a-z') ;;
+  esac
+done
+[ "${protocol}" = "${RUNNER_URL_SCHEME}" ] && [ "${host}" = "${RUNNER_URL_HOST}" ] || exit 0
+printf 'username=%s\n' "${RUNNER_URL_USER}"
+printf 'password=%s\n' "${RUNNER_URL_PASS}"
+URL_CRED_EOF
+    chmod +x "${URL_CRED_HELPER}"
+    # asked before the helper above, and silent for every other host
+    git config --global --replace-all credential.helper "${URL_CRED_HELPER}"
+    if [ -n "${GIT_CRED_HELPER:-}" ]; then
+      git config --global --add credential.helper "${GIT_CRED_HELPER}"
+    fi
+  elif [ -z "${GIT_TOKEN}" ]; then
+    # token refresh: start from the URL token, the refresher replaces it
+    export GIT_TOKEN="${URL_USER}"
+    (umask 077; printf '%s' "${GIT_TOKEN}" > "${GIT_TOKEN_FILE}")
+  fi
+fi
+
 CLONE_ARGS=("--depth" "1")
 if [ -n "${BRANCH}" ]; then
   CLONE_ARGS+=("--branch" "${BRANCH}")
-  echo "Branch: ${BRANCH}"
+  echo "Branch: ${BRANCH}" | mask
 fi
 
-git clone "${CLONE_ARGS[@]}" "${SOURCE_URL}" "${WORK_DIR}" 2>&1
+git clone "${CLONE_ARGS[@]}" "${SOURCE_URL}" "${WORK_DIR}" 2>&1 | mask
 echo "Repository cloned successfully."
 
 if [ -n "${SUB_PATH}" ]; then
@@ -136,6 +236,8 @@ if [ -n "${OSC_ACCESS_TOKEN:-}" ] && [ -n "${CONFIG_SVC:-}" ]; then
     if [ -n "${_extracted}" ]; then OSC_ENV="${_extracted}"; else OSC_ENV="prod"; fi
   fi
 
+  add_mask "${OSC_ACCESS_TOKEN}"
+
   REFRESH_RESULT=$(curl -sf -X POST \
     "https://token.svc.${OSC_ENV:-prod}.osaas.io/runner-token/refresh" \
     -H "Content-Type: application/json" \
@@ -154,16 +256,24 @@ if [ -n "${OSC_ACCESS_TOKEN:-}" ] && [ -n "${CONFIG_SVC:-}" ]; then
   if [ ${config_exit} -eq 0 ]; then
     valid_exports=$(echo "${config_env_output}" | grep "^export [A-Za-z_][A-Za-z0-9_]*=" || true)
     if [ -n "${valid_exports}" ]; then
-      eval "${valid_exports}"
+      # A value that breaks the quoting would be printed by the shell: discard
+      # its output and say only that loading failed.
+      exec 3>&1
+      trap 'rc=$?; echo "[CONFIG] ERROR: could not load the exported variables" >&3; exit $((rc ? rc : 1))' EXIT
+      { eval "${valid_exports}"; } >/dev/null 2>&1
+      trap - EXIT
+      exec 3>&-
+      # names only: redact.js masks the values of the variables loaded here
+      export RUNNER_CONFIG_VARS="$(echo "${valid_exports}" | sed -n 's/^export \([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | tr '\n' ' ')"
       var_count=$(echo "${valid_exports}" | wc -l | tr -d ' ')
       echo "[CONFIG] Loaded ${var_count} environment variable(s)"
     else
       echo "[CONFIG] WARNING: Config service returned success but no valid export statements."
-      echo "[CONFIG] Raw output: ${config_env_output}"
+      echo "[CONFIG] Raw output: ${config_env_output}" | mask --config
     fi
   else
     echo "[CONFIG] ERROR: Failed to load config from '${CONFIG_SVC}' (exit code ${config_exit})."
-    echo "[CONFIG] Raw output: ${config_env_output}"
+    echo "[CONFIG] Raw output: ${config_env_output}" | mask --config
     if echo "${config_env_output}" | grep -qi "expired\|unauthorized\|401"; then
       echo "[CONFIG] Your OSC_ACCESS_TOKEN may have expired. Refresh it and retry."
     fi
@@ -227,7 +337,7 @@ if [ -n "${OSC_ACCESS_TOKEN:-}" ]; then
     echo "ERROR: OSC MCP server registration did not stick in ${CONFIG_FILE}" >&2
     exit 1
   fi
-  echo "OSC MCP server configured (${MCP_URL})"
+  echo "OSC MCP server configured (${MCP_URL})" | mask
 fi
 
 # --- 7. Build the OpenCode command ---
@@ -260,7 +370,7 @@ fi
 # --- 8. Run the OpenCode session ---
 echo ""
 echo "=== OpenCode (Berget) session starting ==="
-echo "Prompt: ${PROMPT}"
+echo "Prompt: ${PROMPT}" | mask
 echo "==========================================="
 echo ""
 
@@ -269,12 +379,13 @@ export OPENCODE_DISABLE_AUTOUPDATE=1
 
 if [ "${STREAM_JSON_ENABLED}" = "1" ] && [ "${RAW_JSON:-0}" != "1" ] && [ "${RAW_JSON:-0}" != "true" ]; then
   set +e
-  opencode "${OPENCODE_ARGS[@]}" "${PROMPT}" | node /runner/format-stream.js
+  RUNNER_MASK_EXTRA="${RUNNER_MASK_EXTRA}" node /runner/redact.js --run-stderr -- \
+    opencode "${OPENCODE_ARGS[@]}" "${PROMPT}" | RUNNER_MASK_EXTRA="${RUNNER_MASK_EXTRA}" node /runner/format-stream.js
   EXIT_CODE=${PIPESTATUS[0]}
   set -e
 else
   set +e
-  opencode "${OPENCODE_ARGS[@]}" "${PROMPT}"
+  mask --run -- opencode "${OPENCODE_ARGS[@]}" "${PROMPT}"
   EXIT_CODE=$?
   set -e
 fi
